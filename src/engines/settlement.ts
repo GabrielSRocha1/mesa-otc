@@ -170,7 +170,9 @@ export class SettlementEngine {
     for (const leg of t.legs) {
       const adapter = this.d.adapters.get(leg.escrowChain, envOfDeal(deal)); if (!adapter) continue;
       try { const st = await adapter.getDealState(deal.id); if (st.status === 'SETTLED') continue; if (st.deposits[leg.index]) { await adapter.supersede(deal.id, deal.revision); const tx = await adapter.refund(deal.id, leg.index); const p = deal.participants.find(x => x.role === leg.from); if (p) p.funding = 'PENDING'; deal.refunds.push({ role: leg.from, legIndex: leg.index, status: 'REFUNDED', txRef: tx.ref }); await this.deals.persist(deal, 'refunded', 'keeper', { legIndex: leg.index, tx: tx.ref }); } }
-      catch (e) { deal.refunds.push({ role: leg.from, legIndex: leg.index, status: 'PENDING', txRef: null }); await this.deals.persist(deal, 'refund.pending', 'keeper', { legIndex: leg.index, error: (e as Error).message }); }
+      // Idempotência (ver deal.ts refundAll): só registra a pendência na PRIMEIRA falha da leg;
+      // ticks seguintes não re-emitem o evento nem empilham outra entrada — evita o loop que inflou o banco.
+      catch (e) { if (!deal.refunds.some(r => r.legIndex === leg.index && r.status === 'PENDING')) { deal.refunds.push({ role: leg.from, legIndex: leg.index, status: 'PENDING', txRef: null }); await this.deals.persist(deal, 'refund.pending', 'keeper', { legIndex: leg.index, error: (e as Error).message }); } }
     }
   }
   private async revealedPreimage(deal: Deal, t: Terms): Promise<string | null> {

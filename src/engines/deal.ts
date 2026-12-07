@@ -598,7 +598,13 @@ export class DealEngine {
       catch (e) { const msg = String((e as Error).message ?? e);
         // Cofre BTC parcial VAZIO (nada depositado): nada a devolver — não vira pendência (evita retry eterno).
         if (isPartialBtc && /nada depositado|não financiado|sem fundos|sem UTXO/i.test(msg)) continue;
-        allDone = false; metrics.adapterErrors.inc({ chain: leg.escrowChain, op: 'refund' }); deal.refunds.push({ role: leg.from, legIndex: leg.index, status: 'PENDING', txRef: null, error: msg.slice(0, 300) }); await this.persist(deal, 'refund.pending', actor, { role: leg.from, error: msg }); }
+        allDone = false; metrics.adapterErrors.inc({ chain: leg.escrowChain, op: 'refund' });
+        // IDEMPOTÊNCIA (incidente 2026-11-28: ~1,19M eventos `refund.pending` para 124 deals — o
+        // banco foi a 1,3 GB): só REGISTRA a pendência na PRIMEIRA falha da leg. Como refundAll roda a
+        // cada tick de reconciliação enquanto a leg não devolve, sem esta guarda cada tick empilhava
+        // outra entrada em `refunds` e persistia um evento novo — crescimento ilimitado. A defesa
+        // on-chain (máquina de estados EVM / UTXO BTC de gasto único) continua sendo o cinto.
+        if (!deal.refunds.some(r => r.legIndex === leg.index && r.status === 'PENDING')) { deal.refunds.push({ role: leg.from, legIndex: leg.index, status: 'PENDING', txRef: null, error: msg.slice(0, 300) }); await this.persist(deal, 'refund.pending', actor, { role: leg.from, error: msg }); } }
     }
     if (allDone && deal.state === 'REFUNDING') await this.transition(deal, 'REFUNDED', 'system');
     if (allDone && cancelled) logger.info({ dealId: deal.id }, 'depósitos devolvidos após cancelamento');
@@ -610,7 +616,11 @@ export class DealEngine {
     // dos filtros do cron (REFUNDING no retry, EXPIRED na recuperação) e o reembolso nunca engatava
     // (ETH do Comprador preso no escrow). BLOCKED→REFUNDING é transição legal: destrava e segue.
     if (deal.state === 'BLOCKED' && deal.refunds.some(r => r.status === 'PENDING')) await this.transition(deal, 'REFUNDING', 'system');
-    if (deal.state !== 'REFUNDING') return deal; deal.refunds = deal.refunds.filter(r => r.status !== 'PENDING'); await this.refundAll(deal, 'keeper', false); return deal; }); }
+    // NÃO limpar as pendências aqui (incidente 2026-11-28): o filtro antigo apagava os PENDING antes de
+    // refundAll, que então re-emitia um evento `refund.pending` por leg A CADA TICK do cron → ~1,19M eventos
+    // para 124 deals. refundAll já re-tenta legs pendentes sozinho (só pula as REFUNDED; `p.funding`
+    // permanece FINAL após falha), então manter os PENDING deixa a guarda de idempotência de refundAll agir.
+    if (deal.state !== 'REFUNDING') return deal; await this.refundAll(deal, 'keeper', false); return deal; }); }
 
   /**
    * CURA de fundos presos (incidente refund BTC 2026-10-22): a reconciliação de `expireNow` é
